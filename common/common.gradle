@@ -1,0 +1,239 @@
+import java.nio.file.*;
+
+ext.oshCoreVersion = '2.0.0'
+
+
+buildscript {
+  repositories {
+    maven {
+      url "https://plugins.gradle.org/m2/"
+    }
+  }
+  dependencies {
+    classpath "biz.aQute.bnd:biz.aQute.bnd.gradle:6.1.0"
+  }
+}
+
+
+allprojects {
+  group = 'org.sensorhub'
+  
+  repositories {
+    mavenCentral()
+  }
+  
+  // set build number to HEAD SHA-1
+  def stdout = new ByteArrayOutputStream()
+  exec {
+    commandLine('git', 'rev-parse', '--short', 'HEAD')
+    standardOutput = stdout
+    // hide errors and don't throw exception if not a git repo
+    errorOutput = new ByteArrayOutputStream()
+    ignoreExitValue = true
+  }
+  ext.buildNumber = "$stdout".trim()
+  
+  afterEvaluate { project ->
+    if (project.hasProperty('sourceCompatibility')) {
+      project.sourceCompatibility = 17
+      project.targetCompatibility = 17
+    }
+  }
+}
+
+
+subprojects {
+  apply plugin: 'java-library'
+  apply plugin: 'java-test-fixtures'
+  apply plugin: 'eclipse'
+  apply plugin: 'maven-publish'
+  apply plugin: 'org.sensorhub.osh-plugin'
+  
+  ext.details = null
+  ext.pom = {} // pom data that subprojects can append to
+  
+  tasks.withType(JavaCompile) {
+    options.encoding = 'UTF-8'
+    options.compilerArgs << "-Xlint:-options"
+  }
+  
+  tasks.withType(Javadoc) {
+    options.encoding = 'UTF-8'
+    options.addStringOption('Xdoclint:none', '-quiet')
+  }
+  
+  eclipse {
+    classpath {
+      downloadJavadoc = true
+      file.whenMerged {
+        entries.each {
+          if (it.hasProperty('exported'))
+            it.exported = true
+        }
+      }
+    }
+  }
+  
+  // custom dependency configurations for embedding jars in OSGi bundle
+  configurations {
+    embeddedApi
+    embeddedImpl
+    embedded
+    embedded.extendsFrom(embeddedApi, embeddedImpl)
+    api.extendsFrom(embeddedApi)
+    implementation.extendsFrom(embeddedImpl)
+  }
+  
+  // default test dependencies
+  dependencies {
+    testImplementation 'junit:junit:4.13'
+    testImplementation 'xmlunit:xmlunit:1.6'
+  }
+  
+  // print test names
+  test {
+    testLogging {
+      events 'PASSED', 'FAILED'
+      showCauses true
+      showStackTraces true
+      exceptionFormat 'full'
+    }
+  }
+  
+  assemble.dependsOn osgi
+  
+  // do stuff at the end in case subprojects add extra info
+  afterEvaluate { project ->
+    
+    // set defaults for some OSGi manifest entries
+    project.osgi {
+      manifest {
+        // main info
+        attributes 'Bundle-SymbolicName': project.group + '.' + project.name
+        if (project.description != null && !attributes['Bundle-Name'])
+          attributes 'Bundle-Name': project.description
+        if (project.details != null && !attributes['Bundle-Description'])
+          attributes 'Bundle-Description': project.details
+        attributes 'Bundle-Version': project.version
+        if (project.buildNumber != null && !project.buildNumber.isEmpty())
+          attributes 'Bundle-BuildNumber': project.buildNumber
+        if (!attributes['Bundle-License'])
+          attributes 'Bundle-License': 'MPL 2.0 (http://mozilla.org/MPL/2.0)'
+        if (!attributes['Bundle-Copyright'] && attributes['Bundle-Vendor'])
+          attributes 'Bundle-Copyright': 'Copyright (c) ' + attributes['Bundle-Vendor'] + '. All Rights Reserved'
+      }
+    }
+    
+    // also use osgi headers in JAR manifest
+    project.jar {
+      manifest {
+        from project.osgi.manifest
+      }
+    }
+    
+    // maven artifact content
+    project.publishing {
+      
+      publications {
+        mavenJava(MavenPublication) {
+          from components.java
+          pom.withXml {
+            asNode().get('version') + ({
+              resolveStrategy = Closure.DELEGATE_FIRST
+              name project.description
+              if (project.details != null)
+                description project.details
+              url 'http://www.opensensorhub.org'
+              licenses {
+                license {
+                  name 'Mozilla Public License Version 2.0'
+                  url 'http://www.mozilla.org/MPL/2.0'
+                  distribution 'repo'
+                }
+              }
+              def repoName = projectDir.parentFile.name
+              scm {
+                url 'https://github.com/opensensorhub/' + repoName + '/tree/master/' + project.name
+                connection 'scm:git:git://github.com/opensensorhub/' + repoName + '.git'
+              }
+              issueManagement {
+                url 'https://github.com/opensensorhub/' + repoName + '/issues'
+                system 'GitHub Issues'
+              }
+            } >> project.pom)
+          }
+        }
+      }
+      repositories {
+        maven {
+          name = "GitHubPackages"
+          url = "https://maven.pkg.github.com/opensensorhub/osh-core"
+          credentials {
+            username = System.getenv("GITHUB_ACTOR")
+            password = System.getenv("GITHUB_TOKEN")
+          }
+        }
+      }
+    }
+    
+    project.tasks.named("generateMetadataFileForMavenJavaPublication") {
+      doFirst {
+        if (System.getenv("GITHUB_ACTOR") == null) {
+          throw new Exception("Environment variable GITHUB_ACTOR not set. Please set to your github username.")
+        }
+        
+        if (System.getenv("GITHUB_TOKEN") == null) {
+          throw new Exception("Environment variable GITHUB_TOKEN not set. Please generate and set to your personal access token: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens")
+        }
+      }
+    }
+    
+    project.tasks.named("publishMavenJavaPublicationToGitHubPackagesRepository") {
+      onlyIf {
+        //
+        MavenArtifactRepository repo = repository as MavenArtifactRepository;
+        MavenPublication pub = publication as MavenPublication;
+        
+        HttpURLConnection connection = new URL("$repo.url/${pub.groupId.replace('.', '/')}/$pub.artifactId/$pub.version/$pub.artifactId-${pub.version}.jar").openConnection();
+        connection.setRequestMethod("GET");
+        connection.setRequestProperty("Authorization", "Basic ${new String(Base64.getEncoder().encode("$repo.credentials.username:$repo.credentials.password".bytes))}");
+        connection.connect();
+        return connection.responseCode == 404;
+      }
+    }
+  }
+  
+  // disable jar task if no source is included
+  if (!new File(project.projectDir, 'src').exists()) {
+    tasks.osgi.enabled = false
+    tasks.jar.enabled = false
+  }
+  
+  // custom task to install in local maven repo
+  task install
+  install.dependsOn(build)
+  install.dependsOn(publishToMavenLocal)
+}
+
+
+// distribution zip files
+apply plugin: 'java-library'
+apply plugin: 'distribution'
+
+tasks.jar.enabled = false
+afterEvaluate { // disable all distTar tasks
+  tasks.each {
+    if (it.name.endsWith('istTar'))
+      it.enabled = false
+  }
+}
+
+
+// collect all configured repositories in parent build
+gradle.projectsEvaluated { g ->
+  if (gradle.parent != null) {
+    gradle.parent.rootProject {
+      repositories.addAll(g.rootProject.repositories)
+    }
+  }
+}
